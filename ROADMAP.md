@@ -348,11 +348,17 @@ Two parts, very different sizes.
 **The small part:** `Tab` / `Shift+Tab` as aliases for `Down` / `Up` inside the
 popup. Two match arms — with the catch that `Tab` currently moves focus out of
 the edit control, so it must be intercepted rather than merely handled.
-**Effort.** S.
+**Effort.** S. ✔️ **Done, but not as specified** — see the revision subsection
+below: `Tab` confirms instead of moving down, and `Shift+Tab` is deliberately
+inert. The premise above is also wrong: `Tab` does *not* currently move focus
+out of the edit control, because `main()`'s message loop never calls
+`IsDialogMessageW`, so no dialog manager is there to move it — a single-line
+`EDIT` ignores the keydown and the `WM_CHAR` was already swallowed by item 1's
+C0 filter. Nothing had to be wrestled away; `Tab` was simply unused.
 
-**The large part — substituting `Alt+Tab` itself.** ✅ **Design approved,
-implementation in progress.** Full design, state machine and test plan now
-live in [docs/alt-tab-hotkey.md](docs/alt-tab-hotkey.md) — summary:
+**The large part — substituting `Alt+Tab` itself.** ✅ **Implemented.** Full
+design, state machine, test plan, and manual-testing notes now live in
+[docs/alt-tab-hotkey.md](docs/alt-tab-hotkey.md) — summary:
 `hotkey=AltTab` becomes a second value for the existing `hotkey=` key
 (mutually exclusive with `CapsLock` and every other single-key value, same
 one-hotkey-at-a-time model as today), implemented as its own module
@@ -360,8 +366,69 @@ one-hotkey-at-a-time model as today), implemented as its own module
 table, since `Alt+Tab` is *hold Alt, tap Tab to advance, release Alt to
 commit* — a genuinely different interaction from wappsw's *press to open,
 type to filter, Enter to commit* — and needs its own state machine, not a new
-key binding. Includes a `Ctrl+Shift+F12` emergency-disable chord. **Effort.**
+key binding. Includes a `Ctrl+Shift+F12` toggle, `Alt+Q` detachment into the
+normal filter mode, and synthetic input on commit so Alt is not left stuck or
+mistaken for a bare menu-focus tap. The autoswitch timer also refuses to fire
+while Alt is held, so it cannot close an Alt+Tab session before commit. **Effort.**
 L.
+
+#### ✔️ Alt+Tab substitution
+
+Implemented in [src/alttab_hook.rs](src/alttab_hook.rs), with the mutually
+exclusive `HotkeyMode::AltTab` configuration path and popup wrappers in
+[src/popup.rs](src/popup.rs). Manual testing fixed three issues that were not
+part of the first implementation: the emergency chord is a toggle, session
+state comes from the popup instead of a second flag, and the committing Alt-up
+uses ordered synthetic input to avoid both a system-wide stuck Alt and a menu
+bar flash.
+
+#### ✔️ Alt+Tab opens only, and `Alt+Q` is gone
+
+Revision after living with the above. The faithful clone of the native
+switcher — hold Alt, tap Tab, release Alt to commit — could only reach migemo
+filtering through `Alt+Q`, and reaching `Q` with Alt held, mid-gesture, before
+any typing can start, proved awkward enough that the filtering went unused.
+Reported as "`Alt+Q` was a bit difficult".
+
+`Alt+Tab` now means no more than *open the popup*, exactly as `CapsLock` does:
+
+| Key | Was | Is |
+| --- | --- | --- |
+| `Alt+Tab`, popup closed | open | open (unchanged) |
+| `Alt+Tab` / `Shift+Alt+Tab`, popup open | next / previous | next / previous (unchanged) |
+| release `Alt` | commit | **nothing** — the popup stays open and can be typed into |
+| `Alt+Q` | detach into filter mode | **removed** — every session is already that |
+| `Tab`, popup open, `Alt` released | nothing (the `EDIT` ignored it) | **confirm**, same as `Enter` |
+| `Shift+Tab`, popup open | nothing (the `EDIT` ignored it) | **nothing**, now swallowed explicitly |
+
+`Tab` takes over as the commit key because the hand is already on it, and
+because the reverse of a commit is nothing — which is what makes `Shift+Tab`
+inert rather than "previous". This is also the answer to the small part of C3
+above, in place of the `Down`/`Up` aliases originally proposed: with
+`Alt+Tab` / `Shift+Alt+Tab` already moving the selection, a third way to move
+down was worth less than a second way to commit. Both live in
+`popup::edit_subclass_proc`, so they apply to every `hotkey=` value, not just
+`AltTab`.
+
+Deleted with the commit-on-release model: the `DETACHED` flag, the
+`popup::alttab_commit` wrapper, and `release_alt_without_activating_menu` with
+its `SendInput` decoy-Ctrl batch — `alttab_hook` no longer inspects or
+swallows a single Alt event, which makes both the stuck-Alt and menu-bar-flash
+bugs structurally impossible rather than worked around. `alttab_hook.rs` is
+about 100 lines shorter.
+
+One new guard was needed in exchange. `popup.rs`'s `WM_ACTIVATE` handler
+ignored a spurious `WA_INACTIVE` by testing whether Alt was held, which was
+only ever sufficient because the popup closed on Alt-up; a popup that now
+stays open can receive that stale notification *after* Alt is released and
+vanish mid-word. The handler re-queries `GetForegroundWindow()` and ignores
+any `WA_INACTIVE` that disagrees with it.
+
+**Verified.** `cargo test` (37 passing, including seven new `row_label` and
+`default_selected` cases) and `cargo build --release`. The keyboard behaviour
+itself is hook-level and needs the manual pass in
+[docs/alt-tab-hotkey.md](docs/alt-tab-hotkey.md)'s test plan, steps 1-11 —
+**not yet run**.
 
 ### 📝 C5 — readline/emacs editing keys in the search box
 
@@ -378,6 +445,55 @@ The control-character swallowing this needs already landed with item 1 —
 `WM_CHAR` in `0x01..=0x1B` is swallowed, so these keys can be handled on
 `WM_KEYDOWN` without the edit control beeping.
 **Effort.** S-M depending on how many keys.
+
+### ✔️ C6 — off-screen windows: the `[off]` tag and `Ctrl+Enter` rescue
+
+A window can end up at coordinates no display covers — most often left on a
+monitor that has since been unplugged, or restored by an app from a position
+saved under a different layout. It is then invisible and unreachable with the
+mouse, and switching to it with `Enter` moves focus to nothing you can see.
+
+**Detection.** `TaskWindow` carries an `offscreen` flag, set in
+`window_list::is_offscreen` from `MonitorFromWindow(hwnd,
+MONITOR_DEFAULTTONULL)` — null for exactly the case wanted, a window rect
+intersecting no monitor. Letting the OS answer avoids rectangle arithmetic of
+our own, which matters because DPI awareness is declined (❌ D1) and the window
+and monitor rects this process reads back on a mixed-scaling setup are
+virtualized. Partly-off-screen windows are deliberately *not* flagged: they are
+still visible and still draggable, and separating them would need exactly that
+arithmetic. Minimized windows get a second opinion from `GetWindowPlacement`'s
+`rcNormalPosition` before a null result is believed, so a build where
+`MonitorFromWindow` does not substitute the restored rectangle cannot turn
+every minimized window into a false `[off]`.
+
+**Display.** A `[off]` tag at the start of the row, beside the existing
+`[min]`, both from the new pure `popup::row_label`. Tags lead so they line up
+down the left edge and stay readable when a title runs off the right of the
+popup. A window can be both: `[min] [off] Mail — olk.exe`.
+
+**Rescue.** `Ctrl+Enter` → `switch::move_to_monitor`, which centres the window
+in the work area of the monitor the *popup* is on (the popup is the foreground
+window by then, and `position_on_foreground_monitor` already put it where the
+user was working), then switches to it. A minimized or maximized window is
+restored first, since `SetWindowPos` on either is not honoured as a move; one
+that was maximized is re-maximized afterwards, onto the monitor it has just
+arrived at. `switch::centered_in` clamps the size to the work area, because a
+window rescued from a 2560x1440 panel onto a 1366x768 one has to come back
+smaller or its title bar lands off-screen again. Deliberately not restricted to
+`[off]` rows — on any row it reads as "bring that window over to this screen",
+which is useful on its own.
+
+Plain `Enter` is unchanged: it switches without moving. Auto-rescuing an
+`[off]` row on `Enter` was considered and rejected — it silently moves a window
+somebody may have parked off-screen on purpose, and the explicit chord costs
+one modifier.
+
+**Verified.** `cargo test` — seven new `switch::centered_in` cases (centring,
+work-area origin offset, clamping per axis, degenerate rects) and the
+`row_label` tag cases above; `cargo build --release`. Both Win32 halves
+(`is_offscreen` against a real disconnected monitor, `move_to_monitor` against
+a maximized and a minimized window) need the manual pass — **not yet run**.
+**Effort.** Was S-M; came in at S.
 
 ### 📝 D3 — match counter in the empty strip at the bottom
 

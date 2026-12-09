@@ -5,14 +5,14 @@ use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPAR
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
     GetMonitorInfoW, GetStockObject, InvalidateRect, MonitorFromWindow, SelectObject,
-    SetBkMode, SetTextColor, TextOutW, HBRUSH, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    PAINTSTRUCT, TRANSPARENT, WHITE_BRUSH,
+    SetBkMode, SetTextColor, TextOutW, HBRUSH, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, TRANSPARENT, WHITE_BRUSH,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::Ime::ImmAssociateContext;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_MENU, VK_Q,
-    VK_RETURN, VK_UP,
+    VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DrawIconEx, GetClientRect,
@@ -147,6 +147,33 @@ thread_local! {
     static STATE: RefCell<PopupState> = RefCell::new(PopupState { items: Vec::new(), icons: Vec::new(), displayed: Vec::new(), selected: 0, scroll_offset: 0 });
 }
 
+/// The text of one list row. Tags come before the title so they line up down
+/// the left edge of the list and stay readable when titles are long enough to
+/// run off the right of the popup: `[min]` for a minimized window (restored on
+/// switch), `[off]` for one that lies entirely outside every display
+/// (`TaskWindow::offscreen`) and therefore needs `Ctrl+Enter` to be of any use,
+/// since plain `Enter` would switch to a window that cannot be seen. A window
+/// can legitimately be both.
+///
+/// Pure, so the tag combinations are unit-testable without a window list.
+fn row_label(title: &str, friendly_name: &str, minimized: bool, offscreen: bool) -> String {
+    let mut label = String::new();
+    if minimized {
+        label.push_str("[min] ");
+    }
+    if offscreen {
+        label.push_str("[off] ");
+    }
+    if title.trim().is_empty() {
+        label.push_str(friendly_name);
+    } else {
+        label.push_str(title);
+        label.push_str("  \u{2014}  ");
+        label.push_str(friendly_name);
+    }
+    label
+}
+
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -252,11 +279,14 @@ pub fn on_hotkey() {
     }
 }
 
-/// The following four are `alttab_hook`'s equivalent of `on_hotkey()`: the
-/// same actions (`open`/`move_selection`/`confirm_selection`/`hide`), but
-/// invoked individually rather than toggled by a single repeated key, since
-/// Alt+Tab's interaction (hold Alt, tap Tab to advance, release to commit)
-/// needs each step addressable on its own. See docs/alt-tab-hotkey.md.
+/// The following three are `alttab_hook`'s equivalent of `on_hotkey()`: the
+/// same actions (`open`/`move_selection`/`hide`), but invoked individually
+/// rather than toggled by a single repeated key, because `Alt+Tab` has to
+/// both open the popup and, once it is open, move the selection -- one key
+/// doing two jobs depending on state. Committing is *not* among them: it
+/// happens through `Enter`/`Tab` in `edit_subclass_proc` like every other
+/// hotkey mode, so the hook never needs to reach it. See
+/// docs/alt-tab-hotkey.md.
 pub(crate) fn alttab_open() {
     let h = hwnd();
     if h.is_null() {
@@ -270,10 +300,6 @@ pub(crate) fn alttab_open() {
 
 pub(crate) fn alttab_advance(delta: i32) {
     move_selection(delta);
-}
-
-pub(crate) fn alttab_commit() {
-    confirm_selection();
 }
 
 pub(crate) fn alttab_cancel() {
@@ -435,6 +461,34 @@ fn confirm_selection() {
     hide();
 }
 
+/// `Ctrl+Enter`: move the selected window onto the monitor the popup is
+/// showing on, centred, and then switch to it. The rescue for an `[off]` row,
+/// and a plain "bring that window over here" for any other row.
+///
+/// The target monitor is read from the popup's own window rather than from the
+/// foreground window, because by this point the popup *is* the foreground
+/// window; `position_on_foreground_monitor` already placed it on the monitor
+/// the user was working on when they opened it, so the popup is the more
+/// direct answer to "here".
+fn rescue_selection() {
+    let target = STATE.with(|s| {
+        let s = s.borrow();
+        s.displayed.get(s.selected).and_then(|&i| s.items.get(i)).map(|w| w.hwnd)
+    });
+    let h = hwnd();
+    let monitor: HMONITOR = unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) };
+    crate::log::log(&format!(
+        "popup::rescue_selection: popup={:?} target={:?} monitor={:?}",
+        h, target, monitor
+    ));
+    // Move and switch before hiding, same foreground-lock reasoning as
+    // confirm_selection above.
+    if let Some(target) = target {
+        switch::move_to_monitor(target, monitor);
+    }
+    hide();
+}
+
 fn position_on_foreground_monitor(h: HWND) {
     let fg = unsafe { GetForegroundWindow() };
     let monitor = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) };
@@ -526,16 +580,7 @@ fn paint(h: HWND) {
                 }
             }
 
-            let base = if item.title.trim().is_empty() {
-                item.friendly_name.clone()
-            } else {
-                format!("{}  \u{2014}  {}", item.title, item.friendly_name)
-            };
-            let label = if item.minimized {
-                format!("[min] {}", base)
-            } else {
-                base
-            };
+            let label = row_label(&item.title, &item.friendly_name, item.minimized, item.offscreen);
             let wide = to_wide(&label);
             let text_y = row_top + (ROW_HEIGHT - 22) / 2;
             unsafe {
@@ -571,8 +616,40 @@ unsafe extern "system" fn edit_subclass_proc(hwnd: HWND, msg: u32, wparam: WPARA
                 hide();
                 return 0;
             }
+            // Ctrl+Enter rescues the selected window onto this monitor
+            // before switching; plain Enter switches and leaves it where it
+            // is. Ctrl+Enter's trailing WM_CHAR (0x0A) is already swallowed
+            // by the C0 filter below, so the edit control never beeps at it.
             VK_RETURN => {
-                confirm_selection();
+                if unsafe { GetKeyState(VK_CONTROL as i32) } as u16 & 0x8000 != 0 {
+                    rescue_selection();
+                } else {
+                    confirm_selection();
+                }
+                return 0;
+            }
+            // Tab confirms, exactly like Enter, and Shift+Tab is swallowed
+            // and does nothing. Both are handled here rather than in
+            // `alttab_hook` because the popup's key map is one map for every
+            // `hotkey=` mode, whichever hotkey opened it.
+            //
+            // Tab was free to take: this popup is a plain WS_POPUP with an
+            // EDIT child and main()'s message loop never calls
+            // IsDialogMessageW, so there is no dialog manager to move focus
+            // on Tab -- a single-line EDIT simply ignores the keydown, and
+            // the trailing WM_CHAR (0x09) is already swallowed by the C0
+            // filter below. It is still handled explicitly rather than left
+            // alone, so that nothing reaches the EDIT once `hotkey=AltTab`
+            // makes Tab a key the user presses constantly.
+            //
+            // This supersedes the "Tab/Shift+Tab as Down/Up" half of roadmap
+            // C3: with `hotkey=AltTab`, Alt+Tab / Shift+Alt+Tab already move
+            // the selection, so Tab is worth more as the commit key under the
+            // finger that is already there.
+            VK_TAB => {
+                if unsafe { GetKeyState(VK_SHIFT as i32) } as u16 & 0x8000 == 0 {
+                    confirm_selection();
+                }
                 return 0;
             }
             VK_UP => {
@@ -646,7 +723,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // press instead of showing the selection the first time. A real
             // dismissal (Esc/Enter/Ctrl+Q/Alt-release-commit/F12-disable)
             // never depends on this handler.
-            if (wparam as u32 & 0xFFFF) == WA_INACTIVE && !alt_held() {
+            //
+            // Second guard, added with the `hotkey=AltTab` rework: the popup
+            // now stays open after Alt is released instead of committing, so a
+            // WA_INACTIVE queued during that same `force_foreground` churn can
+            // arrive *after* Alt is up, when `alt_held()` no longer suppresses
+            // it, and close a popup the user is still typing into. A
+            // notification that disagrees with `GetForegroundWindow` is stale
+            // by definition, so believe the live query instead.
+            if (wparam as u32 & 0xFFFF) == WA_INACTIVE
+                && !alt_held()
+                && unsafe { GetForegroundWindow() } != hwnd
+            {
                 hide();
             }
             0
@@ -675,5 +763,61 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{default_selected, row_label};
+
+    #[test]
+    fn selects_the_previous_window_when_there_is_one() {
+        assert_eq!(default_selected(0), 0);
+        assert_eq!(default_selected(1), 0);
+        assert_eq!(default_selected(2), 1);
+        assert_eq!(default_selected(37), 1);
+    }
+
+    #[test]
+    fn plain_row_is_title_then_app_name() {
+        assert_eq!(
+            row_label("Untitled - Notepad", "notepad.exe", false, false),
+            "Untitled - Notepad  \u{2014}  notepad.exe"
+        );
+    }
+
+    #[test]
+    fn titleless_row_falls_back_to_the_app_name_alone() {
+        assert_eq!(row_label("", "explorer.exe", false, false), "explorer.exe");
+        assert_eq!(row_label("   ", "explorer.exe", false, false), "explorer.exe");
+    }
+
+    #[test]
+    fn minimized_row_is_tagged() {
+        assert_eq!(
+            row_label("Mail", "olk.exe", true, false),
+            "[min] Mail  \u{2014}  olk.exe"
+        );
+    }
+
+    #[test]
+    fn offscreen_row_is_tagged() {
+        assert_eq!(
+            row_label("Old Project", "Code.exe", false, true),
+            "[off] Old Project  \u{2014}  Code.exe"
+        );
+    }
+
+    #[test]
+    fn both_tags_appear_in_a_fixed_order() {
+        assert_eq!(
+            row_label("Mail", "olk.exe", true, true),
+            "[min] [off] Mail  \u{2014}  olk.exe"
+        );
+    }
+
+    #[test]
+    fn tags_survive_an_empty_title() {
+        assert_eq!(row_label("", "Code.exe", false, true), "[off] Code.exe");
     }
 }

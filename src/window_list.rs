@@ -3,13 +3,17 @@ use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows_sys::Win32::Graphics::Gdi::{
+    MonitorFromRect, MonitorFromWindow, MONITOR_DEFAULTTONULL,
+};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetLastActivePopup, GetWindow,
-    GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    GA_ROOTOWNER, GWL_EXSTYLE, GW_OWNER, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, GA_ROOTOWNER, GWL_EXSTYLE, GW_OWNER, WINDOWPLACEMENT, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW,
 };
 
 const APPLICATION_FRAME_HOST: &str = "ApplicationFrameHost.exe";
@@ -22,6 +26,12 @@ pub struct TaskWindow {
     pub exe_path: String, // used for the exe-icon fallback added in stage 6
     pub friendly_name: String,
     pub minimized: bool,
+    /// The window's rectangle intersects no connected display at all, so it
+    /// cannot be seen or reached with the mouse -- typically a window left at
+    /// the coordinates of a monitor that has since been disconnected, or one
+    /// an app restored from a saved position recorded on a different layout.
+    /// `Ctrl+Enter` in the popup brings it back; see `switch::move_to_monitor`.
+    pub offscreen: bool,
 }
 
 /// Enumerate the current virtual desktop's Alt-Tab-eligible top-level windows,
@@ -59,6 +69,13 @@ pub fn enumerate_task_windows(exclude: HWND) -> Vec<TaskWindow> {
 
         let friendly_name = friendly_app_name(&exe_path);
         let minimized = unsafe { IsIconic(hwnd) } != 0;
+        let offscreen = is_offscreen(hwnd, minimized);
+        if offscreen {
+            crate::log::log(&format!(
+                "window_list: {:?} is off-screen (no display intersects it): {:?}",
+                hwnd, title
+            ));
+        }
 
         out.push(TaskWindow {
             hwnd,
@@ -66,6 +83,7 @@ pub fn enumerate_task_windows(exclude: HWND) -> Vec<TaskWindow> {
             exe_path,
             friendly_name,
             minimized,
+            offscreen,
         });
     }
     out
@@ -127,6 +145,41 @@ fn is_cloaked(hwnd: HWND) -> bool {
         )
     };
     hr == 0 && cloaked != 0
+}
+
+/// Whether `hwnd` lies entirely outside every connected display.
+///
+/// `MONITOR_DEFAULTTONULL` makes `MonitorFromWindow` return null for exactly
+/// that case -- the window rect intersects no monitor -- so the test needs no
+/// rectangle arithmetic of our own. That matters here: wappsw is deliberately
+/// DPI-unaware (roadmap D1), so window and monitor rectangles it reads back on
+/// a mixed-scaling multi-monitor setup are virtualized and not safely
+/// comparable. Letting the OS answer the question sidesteps that entirely.
+/// Partly-off-screen windows are deliberately *not* flagged: they are still
+/// visible and reachable, and distinguishing them would need exactly the
+/// rect math this avoids.
+///
+/// Minimized windows get a second opinion. `MonitorFromWindow` is documented
+/// to use a minimized window's restored position rather than its parked
+/// (-32000, -32000) rect, but relying on that alone would turn every
+/// minimized window into a false `[off]` on any build where it does not hold,
+/// so a null result is re-checked against `GetWindowPlacement`'s
+/// `rcNormalPosition` before it is believed.
+fn is_offscreen(hwnd: HWND, minimized: bool) -> bool {
+    if !unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) }.is_null() {
+        return false;
+    }
+    if minimized {
+        let mut placement: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
+        placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        if unsafe { GetWindowPlacement(hwnd, &mut placement) } != 0 {
+            return unsafe {
+                MonitorFromRect(&placement.rcNormalPosition, MONITOR_DEFAULTTONULL)
+            }
+            .is_null();
+        }
+    }
+    true
 }
 
 fn get_window_text(hwnd: HWND) -> String {

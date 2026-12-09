@@ -221,6 +221,7 @@ mod tests {
             exe_path: String::new(),
             friendly_name: friendly_name.to_string(),
             minimized: false,
+            offscreen: false,
         }
     }
 

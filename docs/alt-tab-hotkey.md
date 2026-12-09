@@ -3,6 +3,19 @@
 Design doc for roadmap item [C3](../ROADMAP.md#-c3--tab--shifttab-in-the-list-and-replacing-alttab-outright).
 Implemented in [src/alttab_hook.rs](../src/alttab_hook.rs).
 
+> **Revised after use.** The first implementation was a faithful clone of the
+> native switcher — *hold Alt, tap Tab to advance, release Alt to commit* —
+> with `Alt+Q` as the escape hatch into typing-to-filter. In practice `Alt+Q`
+> was awkward enough to reach that the filtering it unlocked, which is the
+> whole reason to run wappsw rather than the OS switcher, mostly went unused.
+> `Alt+Tab` now means only *open the popup*: releasing Alt does nothing, the
+> popup stays up to be typed into, and `Alt+Tab` / `Shift+Alt+Tab` move the
+> selection while it is open. `Alt+Q`, the `DETACHED` flag and the synthetic
+> Alt-up all went away with the commit-on-release model. The sections below
+> marked **Historical** describe bugs that belonged to that model and no
+> longer apply; they are kept because they document why the code does *not*
+> touch Alt at all today.
+
 ## Goal
 
 An opt-in second value for `hotkey=`: `AltTab` (alias `Alt+Tab`). When set,
@@ -12,13 +25,24 @@ never on unless configured.
 
 ## Why not just add "AltTab" to the single-key table
 
-Every other hotkey in `config.rs` is *press to open, tap again to confirm*
-— that's what [hook.rs](../src/hook.rs) and `popup::on_hotkey` implement.
-Native Alt+Tab is a different interaction entirely: *hold Alt, tap Tab
-(repeatably) to advance, release Alt to commit*. Making that work means
-tracking Alt's own up/down as the commit signal — a small state machine,
-not a new row in the key table. That's why this is its own module
-(`alttab_hook.rs`) rather than a new case inside `hook.rs`.
+Two reasons, and only the second one survives the revision above.
+
+**Originally:** native Alt+Tab is a different interaction from every other
+hotkey in `config.rs` (*press to open, tap again to confirm*, which is what
+[hook.rs](../src/hook.rs) and `popup::on_hotkey` implement) — it needed
+Alt's own up/down tracked as a commit signal, a small state machine rather
+than a new row in the key table.
+
+**Still true now that nothing commits on Alt-up:** `hook.rs` matches a
+single hardware scan code with no modifier held, and swallows it
+unconditionally. `Alt+Tab` is a modifier *combination*, and `Tab` is on
+`hook.rs`'s own list of keys that must never be bound bare (swallowing Tab
+system-wide would brick tabbing everywhere, with no recovery but Task
+Manager). It also needs one key to do two different things depending on
+whether the popup is already open — open it, or move the selection — which
+`on_hotkey`'s open/confirm toggle cannot express. Until roadmap item 2b
+brings real modifier-combo parsing, that is a separate module
+(`alttab_hook.rs`), not a table entry.
 
 ## Config surface
 
@@ -53,10 +77,18 @@ synchronization for a first cut. Revisit only if real timeouts show up.
 ## State machine
 
 One module-level flag in `alttab_hook.rs`: `DISABLED` (has the emergency
-chord fired). Whether a session is "in progress" is **not** tracked with a
-second flag — it's read straight from `popup::is_open()`
+chord been toggled on). Whether a session is "in progress" is **not**
+tracked with a second flag — it's read straight from `popup::is_open()`
 (`IsWindowVisible`) every time, which is why the table below never says
 "session active" as its own condition.
+
+Note what is *absent* from the table: Alt. The hook no longer looks at
+Alt's own key events at all, only at whether Alt happens to be held when a
+`Tab` arrives. Nothing is swallowed on Alt-up, so nothing has to be
+synthesized to put the system's Alt state back (see the two Historical
+sections below for what the committing version had to do instead), and a
+bare Alt tap is untouched because the code it would have to pass through
+does not exist any more.
 
 **This wasn't the first cut.** The first version kept an independent
 `SESSION_ACTIVE` boolean set by Tab and cleared by Alt-up/Esc/the F12
@@ -74,16 +106,39 @@ correctly.
 
 | Input | Condition | Action |
 | --- | --- | --- |
-| Alt down | any time | pass through untouched |
-| Alt up | popup not open | pass through untouched — a bare Alt tap (e.g. menu-bar focus) keeps working |
-| Alt up | popup open, not detached | swallow the real event; `popup::alttab_commit()`; synthesize a replacement (decoy Ctrl tap + synthetic Alt-up) — see "Alt getting stuck" and "menu-bar flash" below |
-| Tab down | Alt not held | pass through untouched — plain Tab elsewhere is not ours |
+| Alt down or up | any time | pass through untouched — never inspected, never swallowed, so a bare Alt tap (e.g. menu-bar focus) behaves exactly as if wappsw were not running |
+| Tab down | Alt not held, popup not open | pass through untouched — somebody else's Tab |
+| Tab down | Alt not held, popup open | pass through; it reaches the popup, where `edit_subclass_proc` confirms the selection (`Shift+Tab` is swallowed there and does nothing) |
 | Tab down | Alt held, popup not open | swallow; `popup::alttab_open()` |
 | Tab down | Alt held, popup already open | swallow; `popup::alttab_advance(-1 if Shift else 1)` |
 | Tab up | Alt held | swallow always (paired with every swallowed Tab down, so no stray keyup reaches anything else) |
-| Esc down | popup open | swallow; `popup::alttab_cancel()`. Alt is likely still physically held; its eventual release passes through normally since the popup is already closed |
+| Esc down | popup open | swallow; `popup::alttab_cancel()` |
 | `Ctrl+Shift+F12` down | any time | **toggle** `DISABLED`; if turning it on and the popup was open, cancel it first. Checked before everything else, including the `DISABLED` short-circuit itself, so it works both mid-session and while already disabled — otherwise there'd be no way back on short of restarting |
 | anything, while `DISABLED` | — | pass straight to `CallNextHookEx`, unconditionally — native Alt+Tab works again |
+
+**Committing and cancelling live in `popup.rs`, not here.** `Enter`, `Tab`,
+`Ctrl+Enter` (the off-screen rescue), `Ctrl+Q` and `Up`/`Down` are all
+`edit_subclass_proc`'s, shared with every single-key `hotkey=` value — one
+popup, one key map, whichever hotkey opened it. The hook only duplicates
+`Esc`, because Alt may still be physically held when it is pressed, and
+`Alt+Esc` is a shell shortcut that would otherwise fire instead.
+
+**Why `Tab` confirms rather than moving the selection.** Roadmap C3's
+"small part" proposed `Tab`/`Shift+Tab` as aliases for `Down`/`Up`. With
+`Alt+Tab` / `Shift+Alt+Tab` already moving the selection, that would have
+made `Tab` the third way to do the same thing while leaving the commit key
+(`Enter`) off on its own, away from the hand that is already on Tab. `Tab`
+confirms instead, and `Shift+Tab` is deliberately inert rather than
+"previous", because the reverse of a *commit* is nothing.
+
+Tab was free to take. C3 assumed a bare `Tab` would move focus out of the
+search box and so had to be intercepted; it does not. The popup is a plain
+`WS_POPUP` with an `EDIT` child and `main()`'s message loop never calls
+`IsDialogMessageW`, so there is no dialog manager to do that — a single-line
+`EDIT` ignores the `Tab` keydown, and the trailing `WM_CHAR` (0x09) was
+already being swallowed by the C0 filter that roadmap item 1 added. Both
+arms are handled explicitly all the same, so that nothing reaches the `EDIT`
+now that `hotkey=AltTab` makes `Tab` a key the user presses constantly.
 
 **`Ctrl+Shift+F12` is a toggle, not a one-way switch** (changed after the
 first round of manual testing): a one-way disable left the process running
@@ -105,26 +160,31 @@ physical key is now up, so act on it directly. The one case this gets
 wrong — both Alt keys held, releasing only one — is accepted as out of
 scope rather than reintroducing the staleness risk to handle it.
 
-`popup::alttab_open/advance/commit/cancel` are thin `pub(crate)` wrappers
-added to `popup.rs` around its existing private `open`/`move_selection`/
-`confirm_selection`/`hide` — no popup UI or rendering changes.
-`popup::is_open()` is the same kind of wrapper around `IsWindowVisible`.
-The first Tab always lands on `default_selected` (index 1, "previous
-window"), **regardless of whether Shift was already held on that first
-press** — see Known simplifications.
+`popup::alttab_open/advance/cancel` are thin `pub(crate)` wrappers added to
+`popup.rs` around its existing private `open`/`move_selection`/`hide` — no
+popup UI or rendering changes. `popup::is_open()` is the same kind of
+wrapper around `IsWindowVisible`. There is no `alttab_commit` any more; it
+existed only for the Alt-up that used to commit. The first Tab always lands
+on `default_selected` (index 1, "previous window"), **regardless of whether
+Shift was already held on that first press** — see Known simplifications.
 
-`DISABLED` never resets at runtime; there's no UI or config to turn Alt+Tab
-interception back on short of restarting the app, mirroring how a
-misconfigured single-key hotkey today has no in-app recovery either
-(Task Manager, or the documented `--quit`-style fallbacks in the roadmap).
+`DISABLED` is a toggle and survives nothing: it is never written to config,
+so a restart always comes back up with interception on.
 
 ## Interaction with `autoswitch`
 
-`autoswitch` (a unique match auto-confirms after a delay) directly
-conflicts with Alt+Tab's commit-on-release model if left alone: it would
-otherwise auto-confirm out from under a still-held Alt, which looks exactly
-like "releasing Alt does nothing" (the popup is already closed by the time
-Alt actually comes up).
+`autoswitch` (a unique match auto-confirms after a delay) conflicts with
+browsing the list while Alt is held: it would otherwise auto-confirm out
+from under the user mid-gesture. The guard described below still applies
+unchanged now that Alt-up no longer commits — what it protects is the
+hold-and-tap browse phase, not the commit.
+
+One consequence worth knowing: on a machine with exactly *one* other window
+open, `Alt+Tab` opens a one-row list while Alt is held, so the timer is
+refused, and nothing re-arms it afterwards because arming only happens on
+`open` and on a keystroke. That single match therefore waits for `Enter` or
+`Tab` rather than switching on its own. Acceptable: with one candidate the
+keypress is immediate anyway.
 
 **First fix attempt, and why it wasn't enough.** `popup::alttab_open()`
 initially called `KillTimer` right after `open()` returned, to cancel
@@ -148,34 +208,40 @@ generalizes correctly beyond `hotkey=AltTab`: committing on a timer while
 Alt is down conflicts with any hold-to-browse interaction, not just this
 one. `alttab_open()` no longer needs its own `KillTimer` call as a result.
 
-## `Alt+Q`: detaching into filter mode
+## Historical: `Alt+Q`, detaching into filter mode
 
-Raised directly after the first round of manual testing confirmed the core
-commit/cancel/toggle mechanics worked: a pure Alt+Tab clone loses wappsw's
-actual strength (migemo filtering), since the hold-to-browse model has no
-typing built in.
+**Removed.** `Alt+Q`, pressed while a session was open, set a `DETACHED`
+flag: from then on Alt's keyup no longer committed, the popup stayed open,
+and `Tab` stopped being intercepted — the popup behaved like the single-key
+path, which is the only way the commit-on-release model could reach migemo
+filtering at all.
 
-`Alt+Q`, while a session is open, sets a `DETACHED` flag and swallows the
-keystroke. From that point on, for the rest of this session:
+It was added for exactly the right reason — a pure Alt+Tab clone throws
+away the one thing wappsw does better than the OS switcher — but the wrong
+way round. Reaching `Q` with Alt held, mid-gesture, before you can start
+typing, is an extra deliberate step in front of the feature that should be
+the default. Reported after living with it as "`Alt+Q` was a bit
+difficult".
 
-- Alt's own keyup no longer commits — the popup stays open regardless of
-  when (or whether) Alt is released, and behaves exactly like the
-  single-key path from here: type to filter (already worked throughout,
-  since letter keys were never intercepted by this hook to begin with —
-  only Tab/Alt/Esc/F12/Q are), `Up`/`Down`/`Enter`/`Esc`/`Ctrl+Q` via
-  `popup.rs`'s existing `edit_subclass_proc`.
-- Tab stops being intercepted too (becomes an ordinary key, same as in
-  single-key mode) — it's no longer meaningful as "advance" once Alt isn't
-  the commit signal.
+What replaced it is not a different shortcut but the removal of the thing
+it was working around: Alt-up no longer commits, so every session is what
+`Alt+Q` used to have to ask for, and `Tab` stays intercepted while Alt is
+held (it is still "advance") while becoming the commit key once Alt is
+released. `DETACHED` went with it, and so did the bug in the section below
+that only existed because `DETACHED` had to be cleared from exactly the
+right place.
 
-`DETACHED` resets to `false` every time a fresh session opens (the `!open
--> open` branch), so it's scoped to one session, not sticky across the
-whole run.
+## Historical: Alt getting stuck "held" system-wide after a switch, and the menu-bar flash
 
-## Alt getting stuck "held" system-wide after a switch, and the menu-bar flash
+**No longer applicable** — both bugs, and the synthetic-input fix for them,
+belonged to the committing Alt-up. The hook does not touch Alt's events at
+all now, so the real Alt-up always reaches the rest of the input pipeline
+and `SendInput` is gone from the module. Kept as the record of *why*
+swallowing an Alt-up is not an option, should anyone be tempted to
+reintroduce a commit-on-release mode.
 
-Two more bugs from manual testing, both about the committing Alt-up, and
-each fix for one reintroduced the other until they were solved together.
+Two bugs from manual testing, both about the committing Alt-up, and each
+fix for one reintroduced the other until they were solved together.
 
 **Bug 1: Alt stuck "held" system-wide.** After committing, Windows itself
 (and every other app) kept behaving as if Alt was still physically held —
@@ -221,7 +287,12 @@ just falls through to an ordinary pass-through rather than re-triggering a
 commit — no explicit tagging of synthetic events was needed to prevent a
 loop.
 
-## Alt+Tab permanently stopped working after using Alt+Q once, until restart
+## Historical: Alt+Tab permanently stopped working after using Alt+Q once, until restart
+
+**No longer applicable** — `DETACHED` no longer exists, so neither does the
+sticky-flag failure mode. The lesson it taught (do not keep a second source
+of truth about session state next to `popup::is_open()`) is the reason the
+state-machine table above still has no "session active" column.
 
 Reported as "`Ctrl+Shift+F12` disable, then re-enable, and Alt+Tab needs a
 restart to work again" — the trigger turned out to be broader than just the
@@ -255,9 +326,16 @@ defense. Not yet confirmed against the user's exact repro — needs a retest.
   immediately. Matching that exactly is a minor UX nuance, not core
   correctness; can be revisited if it's noticeable in practice.
 - **No visual difference** between Alt+Tab mode and the normal popup — it's
-  the same window, same rendering, same typing-to-filter behavior (typing
-  while Alt is held will filter the list same as ever, since only Tab/Esc/
-  Alt itself are intercepted specially).
+  the same window, same rendering, same typing-to-filter behaviour. Only
+  `Tab`, `Esc` and the `F12` chord are intercepted, so letters reach the
+  search box throughout, including while Alt is still held (though `Alt+`
+  letter is a menu accelerator in many apps, so in practice you release
+  Alt first).
+- **The popup outlives the gesture.** Nothing commits on Alt-up, so an
+  `Alt+Tab` you change your mind about leaves the popup on screen until
+  `Esc`, a click elsewhere, or a switch. That is exactly how the single-key
+  modes have always behaved; it is only new relative to the native
+  switcher.
 
 ## Real risks, not yet resolved by design alone
 
@@ -314,9 +392,20 @@ just Notepad) showed it.
 held (`alt_held()`, a new small helper factored out of
 `update_auto_switch_timer`, which already uses the exact same guard for the
 exact same class of problem — see "Interaction with `autoswitch`" above). A
-real dismissal (`Esc`, `Enter`/`Ctrl+Q` in the edit control, the Alt-release
-commit, or `Ctrl+Shift+F12` disabling) never depends on this handler, so
-nothing legitimate is suppressed by the guard.
+real dismissal (`Esc`, `Enter`/`Tab`/`Ctrl+Q` in the edit control, or
+`Ctrl+Shift+F12` disabling) never depends on this handler, so nothing
+legitimate is suppressed by the guard.
+
+*Second guard, added with the revision at the top of this document.* The
+Alt-held test alone was sufficient only because the popup used to close on
+Alt-up: the queued `WA_INACTIVE` had to arrive while Alt was still down to
+matter at all. Now that the popup stays open and gets typed into, the same
+stale notification can land *after* Alt is released, when `alt_held()` no
+longer suppresses it, and close a popup the user is in the middle of
+filtering. The handler therefore also re-queries `GetForegroundWindow()` and
+ignores any `WA_INACTIVE` that disagrees with it — a notification that says
+"you lost focus" while the live query says otherwise is stale by
+definition. Both guards are cheap and independent, so both are kept.
 
 ## `Ctrl+Alt+Tab` / `Win+Alt+Tab` also open wappsw's popup
 
@@ -330,34 +419,44 @@ here as a possible future roadmap item, not undertaken.
 
 ## Test plan
 
-Manual, with `-log` on, `hotkey=AltTab` set:
+Manual, with `-log` on, `hotkey=AltTab` set. Steps 1-8 are the revised
+model; 9-12 are regressions kept from the first implementation.
 
 1. Bare Alt tap (press, release, nothing else) — nothing happens, and
    whatever Alt normally does (e.g. focus a menu bar) still happens.
 2. Alt+Tab (single tap) — popup opens on index 1.
 3. Alt held, Tab tapped repeatedly — selection advances each time, wrapping
-   at the ends.
-4. Alt held, Shift+Tab — selection moves backward.
-5. Release Alt — commits (switches to the highlighted window, popup
-   closes) — same as `Enter` today.
-6. Esc while Alt still held — cancels (popup closes, no switch); releasing
-   Alt afterward does nothing further.
-7. `Ctrl+Shift+F12` — disables; native Alt+Tab (the real OS switcher) works
-   again; pressing the chord again re-enables it.
-8. After a commit (step 5), check Alt-modified behavior elsewhere (e.g.
+   at the ends. Shift+Alt+Tab moves backward.
+4. **Release Alt — nothing happens.** The popup stays open and stays
+   focused; the window behind it does not come forward and no switch
+   occurs.
+5. After step 4, type a few letters — the list filters via migemo, and
+   `Up`/`Down` move the selection. Then `Enter` switches. This is the path
+   `Alt+Q` used to be needed for; it must now be reachable with no extra
+   key at all.
+6. After step 4, press `Tab` — switches to the highlighted window, same as
+   `Enter`. Press `Shift+Tab` instead — nothing happens at all, and in
+   particular the caret stays in the search box (focus must not move to
+   another control).
+7. Esc, with Alt held and again with Alt released — cancels both times
+   (popup closes, no switch).
+8. `Ctrl+Shift+F12` — disables; native Alt+Tab (the real OS switcher) works
+   again; pressing the chord again re-enables it. Then a fresh Alt+Tab must
+   open wappsw's popup normally.
+9. After any switch, check Alt-modified behaviour elsewhere (e.g.
    `Alt+Left`/`Alt+Right` in a browser, or a menu-bar app) works normally —
-   confirms Alt isn't stuck "held".
-9. Alt held, `Alt+Q` — popup stays open after releasing Alt; typing filters
-   the list via migemo; `Up`/`Down`/`Enter`/`Esc` behave as in single-key
-   mode.
-10. Regression for the "stuck after Alt+Q" fix: `Alt+Q` to detach, then
-    `Enter` (or `Esc`, or `Ctrl+Q`) to close that detached session, then a
-    fresh Alt+Tab — must open normally, not silently do nothing.
-11. Regression for the same fix via the `F12` path: get a session detached
-    (`Alt+Q`), then `Ctrl+Shift+F12` to disable while it's still open, then
-    `Ctrl+Shift+F12` again to re-enable, then a fresh Alt+Tab — must open
-    normally.
-12. Regression for the "needed Alt+Tab twice on Notepad" fix: with Notepad
-    focused, press Alt+Tab once — the popup must open and be usable
-    (selection visible, Tab advances it) on that single press, not just on a
-    second one.
+   confirms Alt is not stuck "held". This should now be impossible to break,
+   since no Alt event is ever swallowed, but it is the regression that cost
+   the most to find.
+10. With Notepad focused (the one app where `SetForegroundWindow` needed a
+    retry), press Alt+Tab once — the popup must open and be usable on that
+    single press. Then release Alt and keep typing for several seconds: the
+    popup must not vanish mid-word, which is what the second `WM_ACTIVATE`
+    guard is there to prevent.
+11. `Ctrl+Shift+F12` to disable while a popup is open, then re-enable, then
+    a fresh Alt+Tab — must open normally (the old `DETACHED` stickiness
+    repro; it has no mechanism left, but it is free to check).
+12. Off-screen rescue, which shares the popup with this mode: a row tagged
+    `[off]` must respond to `Ctrl+Enter` by moving that window onto the
+    monitor the popup is on and switching to it. See the roadmap item for
+    the full plan.
