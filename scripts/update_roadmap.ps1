@@ -115,5 +115,19 @@ if ($outputDirectory -and -not (Test-Path -LiteralPath $outputDirectory)) {
     New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
 }
 
-Set-Content -LiteralPath $OutputPath -Value ($lines -join [Environment]::NewLine) -Encoding UTF8
+# The bytes are written explicitly rather than with
+# `Set-Content -Encoding UTF8`, whose meaning depends on the host: Windows
+# PowerShell 5.1 emits a UTF-8 BOM and PowerShell 7 emits none, so the same
+# ROADMAP.md produced two files three bytes apart depending on which shell
+# ran this -- a diff in tasks/roadmap-dashboard.md that is not a content
+# change. CRLF is pinned for the same reason, [Environment]::NewLine
+# following the OS rather than the committed file. .NET resolves a relative
+# path against the process's own working directory rather than PowerShell's,
+# so the path is made absolute before it is handed over.
+if (-not [System.IO.Path]::IsPathRooted($OutputPath)) {
+    $OutputPath = Join-Path (Get-Location).ProviderPath $OutputPath
+}
+$OutputPath = [System.IO.Path]::GetFullPath($OutputPath)
+$utf8WithBom = New-Object System.Text.UTF8Encoding($true)
+[System.IO.File]::WriteAllText($OutputPath, (($lines -join "`r`n") + "`r`n"), $utf8WithBom)
 Write-Output "Wrote $($tasks.Count) roadmap tasks to $OutputPath"
