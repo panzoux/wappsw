@@ -1,0 +1,21 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Update Task Index",
+      "type": "shell",
+      "command": "python scripts/update_tasks.py",
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "New Issue",
+      "type": "shell",
+      "command": "python scripts/new_issue.py",
+      "problemMatcher": []
+    }
+  ]
+}
