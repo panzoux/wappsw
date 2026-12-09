@@ -2,19 +2,29 @@
   "version": "2.0.0",
   "tasks": [
     {
-      "label": "Update Task Index",
+      // Windows PowerShell 5.1 (`powershell`) on purpose, not PowerShell 7
+      // (`pwsh`): the script writes the dashboard with
+      // `Set-Content -Encoding UTF8`, which emits a UTF-8 BOM on 5.1 and no
+      // BOM on 7. The committed tasks/roadmap-dashboard.md has the BOM, so
+      // running this under pwsh would rewrite its first three bytes and show
+      // up as a diff that is not a content change.
+      "label": "Update Roadmap Dashboard",
       "type": "shell",
-      "command": "python scripts/update_tasks.py",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "scripts/update_roadmap.ps1"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
       "group": {
         "kind": "build",
         "isDefault": true
       },
-      "problemMatcher": []
-    },
-    {
-      "label": "New Issue",
-      "type": "shell",
-      "command": "python scripts/new_issue.py",
       "problemMatcher": []
     }
   ]
