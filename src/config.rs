@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_CAPITAL, VK_INSERT, VK_SCROLL};
 
-const DEFAULT_INI: &str = "hotkey=CapsLock\n; autoswitch=500\n; regexcache=100\n; prewarm=true\n";
+const DEFAULT_INI: &str =
+    "hotkey=CapsLock\n; autoswitch=500\n; regexcache=100\n; prewarm=true\n; includeToolWindows=true\n";
 
 /// Auto-switch delay when the INI doesn't set `autoswitch` (or sets it to
 /// a bare `on`/`yes`/`true`).
@@ -31,6 +32,7 @@ pub struct Config {
     pub regex_cache_size: usize,
     /// Compile the 26 single-letter queries in the background at startup.
     pub prewarm: bool,
+    pub include_tool_windows: bool,
 }
 
 fn config_dir() -> PathBuf {
@@ -68,14 +70,15 @@ pub fn load() -> Config {
         HotkeyMode::AltTab => "AltTab".to_string(),
     };
     crate::log::log(&format!(
-        "config: in effect: hotkey={}, autoswitch={}, regexcache={}, prewarm={}",
+        "config: in effect: hotkey={}, autoswitch={}, regexcache={}, prewarm={}, includeToolWindows={}",
         hotkey_desc,
         match cfg.auto_switch_ms {
             Some(ms) => format!("{} ms", ms),
             None => "off".to_string(),
         },
         cfg.regex_cache_size,
-        cfg.prewarm
+        cfg.prewarm,
+        cfg.include_tool_windows,
     ));
     cfg
 }
@@ -87,6 +90,7 @@ fn parse(text: &str) -> Config {
     let mut auto_switch_ms = Some(DEFAULT_AUTO_SWITCH_MS);
     let mut regex_cache_size = crate::matcher::DEFAULT_CACHE_SIZE;
     let mut prewarm = true;
+    let mut include_tool_windows = true;
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
@@ -128,6 +132,14 @@ fn parse(text: &str) -> Config {
                         value
                     )),
                 }
+            } else if key.eq_ignore_ascii_case("includeToolWindows") {
+                match parse_bool(value) {
+                    Some(enabled) => include_tool_windows = enabled,
+                    None => crate::log::log(&format!(
+                        "config: includeToolWindows value \"{}\" is not true or false, ignoring",
+                        value
+                    )),
+                }
             } else {
                 crate::log::log(&format!("config: unknown key \"{}\", ignoring", key));
             }
@@ -142,7 +154,7 @@ fn parse(text: &str) -> Config {
         HotkeyMode::SingleKey { vk: VK_CAPITAL as u32, scancode: CAPS_LOCK_SCANCODE }
     });
 
-    Config { hotkey_mode, auto_switch_ms, regex_cache_size, prewarm }
+    Config { hotkey_mode, auto_switch_ms, regex_cache_size, prewarm, include_tool_windows }
 }
 
 fn parse_bool(value: &str) -> Option<bool> {
@@ -200,6 +212,7 @@ mod tests {
         assert_eq!(cfg.auto_switch_ms, Some(DEFAULT_AUTO_SWITCH_MS));
         assert_eq!(cfg.regex_cache_size, crate::matcher::DEFAULT_CACHE_SIZE);
         assert!(cfg.prewarm);
+        assert!(cfg.include_tool_windows);
     }
 
     #[test]

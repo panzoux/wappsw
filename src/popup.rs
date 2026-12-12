@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -193,7 +193,8 @@ fn edit_hwnd() -> HWND {
 /// Registers the popup window class, creates the (hidden) popup window and
 /// its query edit control. Must be called once from the thread that will
 /// run the message loop.
-pub fn init() {
+pub fn init(include_tool_windows: bool) -> bool {
+    INCLUDE_TOOL_WINDOWS.store(include_tool_windows, Ordering::SeqCst);
     let class_name = to_wide(CLASS_NAME);
     let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
 
@@ -229,6 +230,9 @@ pub fn init() {
             std::ptr::null(),
         )
     };
+    if hwnd.is_null() {
+        return false;
+    }
     POPUP_HWND.store(hwnd as isize, Ordering::SeqCst);
 
     let edit_class = to_wide(EDIT_CLASS_NAME);
@@ -259,6 +263,17 @@ pub fn init() {
     let old_proc =
         unsafe { set_window_long_ptr(edit, GWLP_WNDPROC, edit_subclass_proc as *const () as isize) };
     ORIGINAL_EDIT_PROC.store(old_proc, Ordering::SeqCst);
+    true
+}
+
+/// Set once from `init`: whether titled tool windows (e.g. floating palettes)
+/// are listed alongside normal Alt-Tab windows. See config `includeToolWindows`.
+static INCLUDE_TOOL_WINDOWS: AtomicBool = AtomicBool::new(true);
+
+/// Hides the popup if it is open. Used by the single-key hook when the
+/// configured key (Caps Lock) is pressed again while the popup is up.
+pub(crate) fn close() {
+    hide();
 }
 
 /// Called from the low-level keyboard hook when the configured hotkey fires.
@@ -329,7 +344,8 @@ fn default_selected(items_len: usize) -> usize {
 }
 
 fn open(h: HWND) {
-    let items = mru::order_by_mru(window_list::enumerate_task_windows(h));
+    let include_tool_windows = INCLUDE_TOOL_WINDOWS.load(Ordering::SeqCst);
+    let items = mru::order_by_mru(window_list::enumerate_task_windows(h, include_tool_windows));
     let displayed: Vec<usize> = (0..items.len()).collect();
     let displayed_len = displayed.len();
     let selected = default_selected(items.len());

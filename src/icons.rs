@@ -2,8 +2,8 @@ use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows_sys::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, SendMessageW, GCLP_HICON, GCLP_HICONSM, GET_CLASS_LONG_INDEX, HICON, ICON_SMALL,
-    WM_GETICON,
+    DestroyIcon, SendMessageTimeoutW, GCLP_HICON, GCLP_HICONSM, GET_CLASS_LONG_INDEX, HICON,
+    ICON_SMALL, SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, WM_GETICON,
 };
 #[cfg(target_pointer_width = "64")]
 use windows_sys::Win32::UI::WindowsAndMessaging::GetClassLongPtrW;
@@ -49,8 +49,17 @@ fn to_wide(s: &str) -> Vec<u16> {
 /// resolved exe's default icon via the shell.
 pub fn resolve(hwnd: HWND, exe_path: &str) -> Option<ResolvedIcon> {
     unsafe {
-        let from_window = SendMessageW(hwnd, WM_GETICON, ICON_SMALL as _, 0);
-        if from_window != 0 {
+        let mut from_window = 0;
+        let replied = SendMessageTimeoutW(
+            hwnd,
+            WM_GETICON,
+            ICON_SMALL as _,
+            0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+            25,
+            &mut from_window,
+        );
+        if replied != 0 && from_window != 0 {
             return Some(ResolvedIcon { handle: from_window as HICON, owned: false });
         }
 
@@ -64,6 +73,9 @@ pub fn resolve(hwnd: HWND, exe_path: &str) -> Option<ResolvedIcon> {
         }
     }
 
+    if exe_path.is_empty() {
+        return None;
+    }
     let wide_path = to_wide(exe_path);
     let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
     let result = unsafe {

@@ -12,8 +12,8 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetLastActivePopup, GetWindow,
     GetWindowLongPtrW, GetWindowPlacement, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, GA_ROOTOWNER, GWL_EXSTYLE, GW_OWNER, WINDOWPLACEMENT, WS_EX_APPWINDOW,
-    WS_EX_TOOLWINDOW,
+    IsWindowVisible, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, WINDOWPLACEMENT,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 const APPLICATION_FRAME_HOST: &str = "ApplicationFrameHost.exe";
@@ -36,7 +36,7 @@ pub struct TaskWindow {
 
 /// Enumerate the current virtual desktop's Alt-Tab-eligible top-level windows,
 /// excluding `exclude`, resolving each one's owning process and friendly app name.
-pub fn enumerate_task_windows(exclude: HWND) -> Vec<TaskWindow> {
+pub fn enumerate_task_windows(exclude: HWND, include_tool_windows: bool) -> Vec<TaskWindow> {
     let mut hwnds: Vec<HWND> = Vec::new();
     unsafe {
         EnumWindows(Some(collect_hwnd_proc), &mut hwnds as *mut _ as LPARAM);
@@ -47,7 +47,9 @@ pub fn enumerate_task_windows(exclude: HWND) -> Vec<TaskWindow> {
         if hwnd == exclude {
             continue;
         }
-        if !passes_alt_tab_filter(hwnd) {
+        if !passes_alt_tab_filter(hwnd)
+            && !(include_tool_windows && is_titled_tool_window(hwnd, &get_window_text(hwnd)))
+        {
             continue;
         }
         if is_cloaked(hwnd) {
@@ -132,6 +134,21 @@ fn passes_alt_tab_filter(hwnd: HWND) -> bool {
         }
         hwnd_walk == hwnd
     }
+}
+
+/// A titled tool window (floating palette, utility panel) that the Alt-Tab
+/// filter rejects but that `includeToolWindows` opts back in. Requires a
+/// visible caption or topmost style so untitled helper windows stay out.
+fn is_titled_tool_window(hwnd: HWND, title: &str) -> bool {
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    let has_owner = !unsafe { GetWindow(hwnd, GW_OWNER) }.is_null();
+    if title.trim().is_empty() || ex_style & WS_EX_NOACTIVATE != 0
+        || (ex_style & WS_EX_TOOLWINDOW == 0 && !has_owner)
+    {
+        return false;
+    }
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    style & WS_CAPTION == WS_CAPTION || ex_style & WS_EX_TOPMOST != 0
 }
 
 fn is_cloaked(hwnd: HWND) -> bool {

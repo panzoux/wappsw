@@ -9,13 +9,16 @@
       dist\wappsw-v<version>-x86_64.zip   (x86_64-pc-windows-msvc)
 
     Each zip is flat (no top-level folder) and holds wappsw.exe, README.md,
-    LICENSE, setup\install-task.ps1 and the assets\LICENSE* files. Those last
+    LICENSE, setup\install-task.ps1, scripts\reboot-wappsw.ps1 and the assets\LICENSE* files. Those last
     ones are a redistribution requirement of the Migemo dictionary embedded
     in the exe, and were missing from v0.1.0. The version comes from
     Cargo.toml.
 
     Without -Publish this only runs `cargo test`, builds each target and
     writes into dist\ -- nothing leaves the machine.
+
+    Requires Rust installed through rustup and the Visual Studio C++ Build Tools.
+    Install Rust from https://rust-lang.org/tools/install/.
 
     With -Publish it first checks that master is clean, contains origin/master,
     that the tag doesn't exist yet, and that -Targets covers every officially
@@ -85,6 +88,7 @@ $Payload = @(
     'README.md',
     'LICENSE',
     'setup/install-task.ps1',
+    'scripts/reboot-wappsw.ps1',
     'assets/LICENSE',
     'assets/LICENSE_Mozc',
     'assets/LICENSE_UniDic'
@@ -101,6 +105,19 @@ function Get-PeMachine([string]$Path) {
     return [BitConverter]::ToUInt16($bytes, $peOffset + 4)
 }
 
+function Find-RustExecutable([string]$Name) {
+    $command = Get-Command "$Name.exe" -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($command) { return $command.Source }
+
+    $cargoHome = $env:CARGO_HOME
+    if (-not $cargoHome) { $cargoHome = Join-Path $env:USERPROFILE '.cargo' }
+    $path = Join-Path $cargoHome "bin\$Name.exe"
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+        return (Resolve-Path -LiteralPath $path).ProviderPath
+    }
+}
+
 # --- what are we releasing --------------------------------------------------
 
 $versionLine = Select-String -Path $Manifest -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
@@ -114,22 +131,32 @@ foreach ($t in $Targets) {
     }
 }
 
+# Check the Rust tools before installing targets or building anything.
+$rustupExe = Find-RustExecutable 'rustup'
+$cargoExe = Find-RustExecutable 'cargo'
+if (-not $rustupExe -or -not $cargoExe) {
+    throw @'
+Rust release tools are missing. This script needs both rustup.exe and cargo.exe.
+1. Download and run rustup-init.exe from https://rust-lang.org/tools/install/.
+2. Install the default stable MSVC toolchain and the Visual Studio C++ Build Tools if prompted.
+3. Open a new PowerShell window. Run rustup --version and cargo --version, then rerun scripts\release.ps1.
+'@
+}
+Invoke-Native 'cargo --version' { & $cargoExe --version }
+
 # A target whose standard library isn't installed is installed on the spot
 # rather than treated as an error: this is the fix for v0.2.0 shipping
 # without an x86_64 zip, built on a machine that only had i686 on hand.
 # Re-derive $installed from rustup itself (not the sysroot layout) after
 # each add so this stays correct regardless of how rustup lays out targets.
 function Get-InstalledTargets {
-    @(& rustup target list --installed)
-}
-if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
-    throw 'rustup is not on PATH -- needed to install missing targets automatically.'
+    Invoke-Native 'rustup target list --installed' { & $rustupExe target list --installed }
 }
 $installed = Get-InstalledTargets
 foreach ($t in $Targets) {
     if ($installed -notcontains $t) {
         Write-Host "target '$t' is not installed -- installing it (rustup target add $t)..." -ForegroundColor Yellow
-        Invoke-Native "rustup target add $t" { rustup target add $t }
+        Invoke-Native "rustup target add $t" { & $rustupExe target add $t }
         $installed = Get-InstalledTargets
         if ($installed -notcontains $t) { throw "rustup target add $t reported success but the target still isn't listed as installed" }
     }
@@ -171,7 +198,7 @@ if ($Publish) {
 # --- test and build ---------------------------------------------------------
 
 Write-Host "`n-- cargo test --" -ForegroundColor Cyan
-Invoke-Native 'cargo test' { cargo test --locked --manifest-path $Manifest }
+Invoke-Native 'cargo test' { & $cargoExe test --locked --manifest-path $Manifest }
 
 $targetDir = $env:CARGO_TARGET_DIR
 if (-not $targetDir) { $targetDir = Join-Path $Repo 'target' }
@@ -182,7 +209,7 @@ foreach ($t in $Targets) {
     Write-Host "`n-- build $t --" -ForegroundColor Cyan
     # --target puts the exe under target\<triple>\release, so a running
     # target\release\wappsw.exe never locks the release build.
-    Invoke-Native "cargo build ($t)" { cargo build --release --locked --target $t --manifest-path $Manifest }
+    Invoke-Native "cargo build ($t)" { & $cargoExe build --release --locked --target $t --manifest-path $Manifest }
 
     $exe = Join-Path $targetDir "$t\release\wappsw.exe"
     $machine = Get-PeMachine $exe
@@ -239,6 +266,8 @@ Invoke-Native 'git tag' { git -C $Repo tag -a $Tag -m "wappsw $Tag" }
 Invoke-Native 'git push master' { git -C $Repo push origin master }
 Invoke-Native "git push $Tag" { git -C $Repo push origin $Tag }
 Invoke-Native 'gh release create' {
-    gh release create $Tag @zips --repo panzoux/wappsw --title "wappsw $Tag" --notes-file $NotesFile --verify-tag
+    $releaseArgs = @('--repo', 'panzoux/wappsw', '--title', "wappsw $Tag", '--notes-file', $NotesFile, '--verify-tag')
+    if (($Version -split '\+', 2)[0].Contains('-')) { $releaseArgs += '--prerelease' }
+    gh release create $Tag @zips @releaseArgs
 }
 Write-Host "`nPublished $Tag." -ForegroundColor Green
